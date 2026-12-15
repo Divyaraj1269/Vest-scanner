@@ -1,0 +1,31 @@
+name: Vest EUR/USD Scanner
+
+on:
+  schedule:
+    - cron: "*/5 7-15 * * 1-5"
+  workflow_dispatch:
+    inputs:
+      test_alert:
+        description: "Send a test Telegram alert instead of scanning"
+        required: false
+        default: "false"
+        type: boolean
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - run: pip install yfinance pandas
+      - env:
+          VEST_TG_TOKEN: ${{ secrets.VEST_TG_TOKEN }}
+          VEST_TG_CHAT_ID: ${{ secrets.VEST_TG_CHAT_ID }}
+        run: |
+          if [ "${{ github.event.inputs.test_alert }}" = "true" ]; then
+            python vest_eurusd_scanner.py --test-alert
+          else
+            python vest_eurusd_scanner.py --once
+          fi
