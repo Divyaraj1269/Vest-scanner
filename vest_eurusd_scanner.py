@@ -1,22 +1,31 @@
 #!/usr/bin/env python3
 """
-Vest Markets EUR/USD Session Trend-Pullback Live Scanner
---------------------------------------------------------
-100% free standalone alternative to TradingView paid alerts.
-- Fetches live EUR/USD candles via Yahoo Finance (yfinance, no API key needed).
-- Runs the exact 1H 50 EMA + 15m 20 EMA + 5m rejection candle strategy.
-- Computes exact Vest Markets USD notional size ($6 Eval / $5 Funded, capped at 5x).
-- Sends instant Windows desktop alerts (sound + popup) AND optional Telegram phone alerts.
+Vest Markets Multi-Asset Pro Scanner (Fast-Pass + Drawdown Shield)
+------------------------------------------------------------------
+Scans 4 liquid Vest Markets perpetuals, each ONLY during its peak IST session:
+  1. GOLD-PERP    (GC=F)     | 08:00 - 21:30 IST | Max Lev Cap: 3.0x
+  2. EUR-USD-PERP (EURUSD=X) | 12:30 - 21:00 IST | Max Lev Cap: 5.0x
+  3. GBP-USD-PERP (GBPUSD=X) | 12:30 - 21:00 IST | Max Lev Cap: 5.0x
+  4. NAS100-PERP  (NQ=F)     | 18:30 - 22:30 IST | Max Lev Cap: 5.0x
 
-Install requirements once:
-    pip install yfinance pandas
+4-Point High-Accuracy Confluence Engine:
+  1. 1H Trend Alignment: Close > 1H 50 EMA, 1H 20 EMA > 1H 50 EMA, 50 EMA sloping up (reversed for shorts).
+  2. 15m Value Pullback + RSI Reset: Pullback to 15m 20 EMA with 15m RSI(14) in 35-58 (long) / 42-65 (short).
+  3. 5m Rejection Trigger: Strong engulfing or rejection pin bar closing with real body momentum.
+  4. ATR Volatility Guardrail: Filters out dead chop and news-spike stops; caps notional at Vest's TLL limit.
+
+Dynamic Drawdown-Shield Risk Sizing (Evaluation = $100 target, $60 static max DD):
+  - Evaluation Normal (Equity >= $980): $10 risk -> $20 (2R) | 5 net wins pass
+  - Drawdown Shield   ($960 - $979):    $6 risk  -> $12 (2R) | protects floor
+  - Survival Mode     (< $960):         $4 risk  -> $8  (2R) | 5+ extra losses of cushion
+  - Funded Mode:                        $5 risk  -> $10 (2R) | protects payouts
 
 Usage:
-    python vest_eurusd_scanner.py              # Run live scanner (checks every 60s)
-    python vest_eurusd_scanner.py --once       # Run one diagnostic check right now
-    python vest_eurusd_scanner.py --test-alert # Test desktop & Telegram alerts
-    python vest_eurusd_scanner.py --log-loss   # Record a losing trade (locks at 2/day)
-    python vest_eurusd_scanner.py --reset-day  # Reset today's loss counter
+    python vest_eurusd_scanner.py              # Run continuously (checks every 60s)
+    python vest_eurusd_scanner.py --once       # Run one full multi-asset scan (used by GitHub Actions)
+    python vest_eurusd_scanner.py --test-alert # Send test Windows + Telegram notification
+    python vest_eurusd_scanner.py --log-loss   # Record a losing trade locally
+    python vest_eurusd_scanner.py --reset-day  # Reset today's local loss counter
 """
 
 import argparse
@@ -39,40 +48,93 @@ except ImportError:
     sys.exit(1)
 
 # ============================================================================
-# 1. USER CONFIGURATION (EDIT THESE BEFORE RUNNING)
+# 1. USER CONFIGURATION
 # ============================================================================
-ACCOUNT_MODE = "EVAL"        # "EVAL" ($6 risk) or "FUNDED" ($5 risk)
-ACCOUNT_SIZE_USD = 1000.0    # Vest account size
-RISK_EVAL_USD = 6.0          # 0.6% of $1,000 (10% of $60 drawdown)
-RISK_FUNDED_USD = 5.0        # 0.5% of $1,000
-RR_TARGET = 2.0              # 1:2 Risk-to-Reward
-MAX_LEVERAGE_CAP = 5.0       # Vest FX Temporary Leverage Limit cap (5x)
-MAX_DAILY_LOSSES = 2         # Self-imposed daily loss cap
+ACCOUNT_MODE = "EVAL"          # "EVAL" (fast-pass $10 base) or "FUNDED" ($5 base)
+CURRENT_EQUITY = 1000.0        # Update if your balance drops below $980 to auto-enable Drawdown Shield
+ACCOUNT_SIZE_USD = 1000.0
+RR_TARGET = 2.0                # 1:2 Risk-to-Reward (change to 2.5 for 4-win pass)
+MAX_DAILY_LOSSES = 2           # Hard stop for the day after 2 losses
 
-# Strategy parameters
-TICKER = "EURUSD=X"          # Yahoo Finance EUR/USD spot feed
-EMA_1H_LEN = 50
+# Dynamic risk ladder (protects the $940 static floor)
+RISK_EVAL_NORMAL = 10.0        # Equity >= $980 (5 net wins to pass $100)
+RISK_EVAL_SHIELD = 6.0         # Equity $960 - $979
+RISK_EVAL_SURVIVAL = 4.0       # Equity < $960
+RISK_FUNDED = 5.0              # Funded phase risk
+
+# Assets & their optimal IST trading windows (hour, minute)
+# Only trades each market when real institutional liquidity is active.
+ASSETS = [
+    {
+        "name": "GOLD-PERP",
+        "ticker": "GC=F",
+        "start_ist": (8, 0),
+        "end_ist": (21, 30),
+        "max_lev": 3.0,        # Vest Gold TLL cap = 3x
+        "decimals": 2,
+        "min_sl_pct": 0.0012,  # 0.12% min stop (filters noise)
+        "max_sl_pct": 0.0080,  # 0.80% max stop (filters news spikes)
+    },
+    {
+        "name": "EUR-USD-PERP",
+        "ticker": "EURUSD=X",
+        "start_ist": (12, 30),
+        "end_ist": (21, 0),
+        "max_lev": 5.0,        # Vest FX TLL cap = 5x
+        "decimals": 5,
+        "min_sl_pct": 0.0005,
+        "max_sl_pct": 0.0040,
+    },
+    {
+        "name": "GBP-USD-PERP",
+        "ticker": "GBPUSD=X",
+        "start_ist": (12, 30),
+        "end_ist": (21, 0),
+        "max_lev": 5.0,        # Vest FX TLL cap = 5x
+        "decimals": 5,
+        "min_sl_pct": 0.0006,
+        "max_sl_pct": 0.0045,
+    },
+    {
+        "name": "NAS100-PERP",
+        "ticker": "NQ=F",
+        "start_ist": (18, 30),
+        "end_ist": (22, 30),
+        "max_lev": 5.0,        # Vest Indices TLL cap = 5x
+        "decimals": 2,
+        "min_sl_pct": 0.0010,
+        "max_sl_pct": 0.0070,
+    },
+]
+
+# Indicator parameters
+EMA_1H_FAST = 20
+EMA_1H_SLOW = 50
 EMA_15M_LEN = 20
+RSI_LEN = 14
+ATR_LEN = 14
 SWING_LOOKBACK = 6
-PIP_SIZE = 0.0001
-SL_BUFFER_PIPS = 2.0
-MIN_SL_PIPS = 3.0
-
-# Session window: 13:00 - 20:30 IST = 07:30 - 15:00 UTC (India has no DST)
-SESSION_START_UTC = (7, 30)
-SESSION_END_UTC = (15, 0)
 CHECK_INTERVAL_SEC = 60
 
-# Optional Telegram alerts (leave blank to use Windows desktop alerts only)
+# Telegram settings (read from GitHub Secrets or local env vars)
 TELEGRAM_BOT_TOKEN = os.environ.get("VEST_TG_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("VEST_TG_CHAT_ID", "")
 
 STATE_FILE = "vest_daily_state.json"
+IST = timezone(timedelta(hours=5, minutes=30))
+
 
 # ============================================================================
-# 2. STATE & DAILY LOSS LOCKOUT
+# 2. RISK & STATE HELPERS
 # ============================================================================
-IST = timezone(timedelta(hours=5, minutes=30))
+def get_active_risk() -> tuple[float, str]:
+    if ACCOUNT_MODE.upper() == "FUNDED":
+        return RISK_FUNDED, "FUNDED"
+    if CURRENT_EQUITY >= 980.0:
+        return RISK_EVAL_NORMAL, "EVAL FAST ($10)"
+    if CURRENT_EQUITY >= 960.0:
+        return RISK_EVAL_SHIELD, "EVAL SHIELD ($6)"
+    return RISK_EVAL_SURVIVAL, "EVAL SURVIVAL ($4)"
 
 
 def ist_today_str() -> str:
@@ -81,7 +143,7 @@ def ist_today_str() -> str:
 
 def load_state() -> dict:
     today = ist_today_str()
-    default = {"date": today, "losses": 0, "last_signal_bar": ""}
+    default = {"date": today, "losses": 0, "last_bars": {}}
     if not os.path.exists(STATE_FILE):
         return default
     try:
@@ -89,6 +151,7 @@ def load_state() -> dict:
             data = json.load(f)
         if data.get("date") != today:
             return default
+        data.setdefault("last_bars", {})
         return data
     except Exception:
         return default
@@ -100,17 +163,16 @@ def save_state(state: dict) -> None:
 
 
 # ============================================================================
-# 3. ALERTS (WINDOWS DESKTOP + TELEGRAM)
+# 3. NOTIFICATIONS (WINDOWS DESKTOP + TELEGRAM)
 # ============================================================================
 def send_desktop_alert(title: str, message: str) -> None:
     if platform.system() == "Windows":
         try:
             import winsound
-            winsound.Beep(1000, 300)
-            winsound.Beep(1400, 300)
+            winsound.Beep(1000, 250)
+            winsound.Beep(1400, 250)
         except Exception:
             pass
-        # Native PowerShell balloon notification (no extra libraries needed)
         safe_title = title.replace("'", "''")
         safe_msg = message.replace("'", "''").replace("\n", " | ")
         ps_cmd = (
@@ -130,8 +192,6 @@ def send_desktop_alert(title: str, message: str) -> None:
             )
         except Exception:
             pass
-    else:
-        print("\a", end="", flush=True)
 
 
 def send_telegram_alert(text: str) -> bool:
@@ -149,16 +209,16 @@ def send_telegram_alert(text: str) -> bool:
 
 
 def dispatch_alert(title: str, body: str) -> None:
-    print("\n" + "=" * 62)
+    print("\n" + "=" * 64)
     print(f"ALERT: {title}")
     print(body)
-    print("=" * 62 + "\n")
+    print("=" * 64 + "\n")
     send_desktop_alert(title, body)
     send_telegram_alert(f"{title}\n\n{body}")
 
 
 # ============================================================================
-# 4. MARKET DATA & STRATEGY ENGINE
+# 4. TECHNICAL INDICATORS & DATA
 # ============================================================================
 def fetch_ohlc(ticker: str, interval: str, period: str) -> pd.DataFrame:
     df = yf.download(
@@ -169,144 +229,187 @@ def fetch_ohlc(ticker: str, interval: str, period: str) -> pd.DataFrame:
         auto_adjust=False,
     )
     if df is None or df.empty:
-        raise RuntimeError(f"Empty data returned for {ticker} ({interval})")
+        raise RuntimeError(f"No data for {ticker} ({interval})")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0] for c in df.columns]
-    df = df[["Open", "High", "Low", "Close"]].dropna()
-    return df
+    return df[["Open", "High", "Low", "Close"]].dropna()
 
 
-def is_in_session(now_utc: datetime) -> bool:
-    if now_utc.weekday() >= 5:  # Saturday / Sunday
+def compute_rsi(series: pd.Series, length: int = 14) -> pd.Series:
+    delta = series.diff()
+    gain = delta.clip(lower=0.0)
+    loss = -delta.clip(upper=0.0)
+    avg_gain = gain.ewm(alpha=1.0 / length, adjust=False).mean()
+    avg_loss = loss.ewm(alpha=1.0 / length, adjust=False).mean()
+    rs = avg_gain / avg_loss.replace(0.0, 1e-10)
+    return 100.0 - (100.0 / (1.0 + rs))
+
+
+def compute_atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
+    prev_close = df["Close"].shift(1)
+    tr = pd.concat(
+        [
+            df["High"] - df["Low"],
+            (df["High"] - prev_close).abs(),
+            (df["Low"] - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    return tr.ewm(alpha=1.0 / length, adjust=False).mean()
+
+
+def is_asset_session_open(asset: dict, now_ist: datetime) -> bool:
+    if now_ist.weekday() >= 5:  # Saturday / Sunday
         return False
-    cur = (now_utc.hour, now_utc.minute)
-    return SESSION_START_UTC <= cur <= SESSION_END_UTC
+    cur = (now_ist.hour, now_ist.minute)
+    return asset["start_ist"] <= cur <= asset["end_ist"]
 
 
-def evaluate_market(state: dict, verbose: bool = False) -> None:
-    now_utc = datetime.now(timezone.utc)
-    now_ist = now_utc.astimezone(IST)
-    in_sess = is_in_session(now_utc)
+# ============================================================================
+# 5. 4-POINT CONFLUENCE STRATEGY ENGINE
+# ============================================================================
+def scan_asset(asset: dict, state: dict, now_ist: datetime, verbose: bool = False) -> None:
+    name = asset["name"]
+    ticker = asset["ticker"]
+    dec = asset["decimals"]
 
-    df_1h = fetch_ohlc(TICKER, "60m", "30d")
-    df_15m = fetch_ohlc(TICKER, "15m", "7d")
-    df_5m = fetch_ohlc(TICKER, "5m", "2d")
-
-    if len(df_1h) < EMA_1H_LEN + 3 or len(df_15m) < EMA_15M_LEN + 3 or len(df_5m) < SWING_LOOKBACK + 3:
-        print("Waiting for sufficient candle history...")
+    if not is_asset_session_open(asset, now_ist):
+        if verbose:
+            s_h, s_m = asset["start_ist"]
+            e_h, e_m = asset["end_ist"]
+            print(f"[{now_ist.strftime('%H:%M IST')}] {name:12s} | Session CLOSED ({s_h:02d}:{s_m:02d}-{e_h:02d}:{e_m:02d} IST)")
         return
 
-    # Use closed candles (index -2 is the most recently closed candle; -1 is still forming)
-    df_1h["ema50"] = df_1h["Close"].ewm(span=EMA_1H_LEN, adjust=False).mean()
-    c1h, prev1h = df_1h.iloc[-2], df_1h.iloc[-3]
+    df_1h = fetch_ohlc(ticker, "60m", "30d")
+    df_15m = fetch_ohlc(ticker, "15m", "7d")
+    df_5m = fetch_ohlc(ticker, "5m", "2d")
 
-    bullish_bias = (c1h["Close"] > c1h["ema50"]) and (c1h["Low"] >= prev1h["Low"])
-    bearish_bias = (c1h["Close"] < c1h["ema50"]) and (c1h["High"] <= prev1h["High"])
-    bias_label = "BULLISH (Longs Only)" if bullish_bias else "BEARISH (Shorts Only)" if bearish_bias else "CHOP / NO TRADE"
+    if len(df_1h) < EMA_1H_SLOW + 5 or len(df_15m) < EMA_15M_LEN + 5 or len(df_5m) < ATR_LEN + 5:
+        print(f"[{now_ist.strftime('%H:%M IST')}] {name:12s} | Insufficient bars")
+        return
 
+    # 1. 1H Strong Trend & Slope Filter (closed candles)
+    df_1h["ema20"] = df_1h["Close"].ewm(span=EMA_1H_FAST, adjust=False).mean()
+    df_1h["ema50"] = df_1h["Close"].ewm(span=EMA_1H_SLOW, adjust=False).mean()
+    c1h, p1h = df_1h.iloc[-2], df_1h.iloc[-3]
+
+    bull_1h = (c1h["Close"] > c1h["ema50"]) and (c1h["ema20"] > c1h["ema50"]) and (c1h["ema50"] > p1h["ema50"])
+    bear_1h = (c1h["Close"] < c1h["ema50"]) and (c1h["ema20"] < c1h["ema50"]) and (c1h["ema50"] < p1h["ema50"])
+    bias_txt = "BULL" if bull_1h else "BEAR" if bear_1h else "CHOP"
+
+    # 2. 15m Value Pullback + RSI Reset Filter
     df_15m["ema20"] = df_15m["Close"].ewm(span=EMA_15M_LEN, adjust=False).mean()
+    df_15m["rsi"] = compute_rsi(df_15m["Close"], RSI_LEN)
     c15 = df_15m.iloc[-2]
-    in_bull_pb = (c15["Low"] <= c15["ema20"] * 1.0005) and (c15["Close"] >= c15["ema20"] * 0.9985)
-    in_bear_pb = (c15["High"] >= c15["ema20"] * 0.9995) and (c15["Close"] <= c15["ema20"] * 1.0015)
 
-    # 5m closed candle rejection trigger
+    bull_pb = (c15["Low"] <= c15["ema20"] * 1.0012) and (c15["Close"] >= c15["ema20"] * 0.9975) and (35.0 <= c15["rsi"] <= 58.0)
+    bear_pb = (c15["High"] >= c15["ema20"] * 0.9988) and (c15["Close"] <= c15["ema20"] * 1.0025) and (42.0 <= c15["rsi"] <= 65.0)
+
+    # 3. 5m Rejection Trigger + Momentum Confirmation
+    df_5m["atr"] = compute_atr(df_5m, ATR_LEN)
     c5 = df_5m.iloc[-2]
     p5 = df_5m.iloc[-3]
     bar_id = str(df_5m.index[-2])
 
-    body = abs(c5["Close"] - c5["Open"])
-    prev_body = abs(p5["Close"] - p5["Open"])
-    rng = c5["High"] - c5["Low"]
-    lower_wick = min(c5["Open"], c5["Close"]) - c5["Low"]
-    upper_wick = c5["High"] - max(c5["Open"], c5["Close"])
+    atr = float(c5["atr"])
+    body = abs(float(c5["Close"] - c5["Open"]))
+    prev_body = abs(float(p5["Close"] - p5["Open"]))
+    rng = float(c5["High"] - c5["Low"])
+    lower_wick = min(float(c5["Open"]), float(c5["Close"])) - float(c5["Low"])
+    upper_wick = float(c5["High"]) - max(float(c5["Open"]), float(c5["Close"]))
 
-    bull_engulf = (c5["Close"] > c5["Open"]) and (p5["Close"] < p5["Open"]) and (c5["Close"] > p5["Open"]) and (body > prev_body)
-    bull_pin = (c5["Close"] > c5["Open"]) and (rng > 0) and (lower_wick >= body * 1.5) and ((c5["Close"] - c5["Low"]) / rng >= 0.60)
-    bull_trigger = bull_engulf or bull_pin
+    min_momentum = body >= (atr * 0.25)
+    bull_engulf = (c5["Close"] > c5["Open"]) and (p5["Close"] < p5["Open"]) and (c5["Close"] > p5["Open"]) and (body > prev_body) and min_momentum
+    bull_pin = (c5["Close"] > c5["Open"]) and (rng > 0) and (lower_wick >= body * 1.4) and ((c5["Close"] - c5["Low"]) / rng >= 0.62) and (rng >= atr * 0.5)
+    bull_trig = bull_engulf or bull_pin
 
-    bear_engulf = (c5["Close"] < c5["Open"]) and (p5["Close"] > p5["Open"]) and (c5["Close"] < p5["Open"]) and (body > prev_body)
-    bear_pin = (c5["Close"] < c5["Open"]) and (rng > 0) and (upper_wick >= body * 1.5) and ((c5["High"] - c5["Close"]) / rng >= 0.60)
-    bear_trigger = bear_engulf or bear_pin
+    bear_engulf = (c5["Close"] < c5["Open"]) and (p5["Close"] > p5["Open"]) and (c5["Close"] < p5["Open"]) and (body > prev_body) and min_momentum
+    bear_pin = (c5["Close"] < c5["Open"]) and (rng > 0) and (upper_wick >= body * 1.4) and ((c5["High"] - c5["Close"]) / rng >= 0.62) and (rng >= atr * 0.5)
+    bear_trig = bear_engulf or bear_pin
 
-    losses = state.get("losses", 0)
-    locked = losses >= MAX_DAILY_LOSSES
-    risk_usd = RISK_EVAL_USD if ACCOUNT_MODE.upper() == "EVAL" else RISK_FUNDED_USD
-
-    status_line = (
-        f"[{now_ist.strftime('%H:%M:%S IST')}] EUR/USD={c5['Close']:.5f} | "
-        f"Session={'OPEN' if in_sess else 'CLOSED'} | 1H={bias_label} | "
-        f"15m PB={'YES' if (in_bull_pb or in_bear_pb) else 'NO'} | "
-        f"Losses={losses}/{MAX_DAILY_LOSSES}"
+    print(
+        f"[{now_ist.strftime('%H:%M IST')}] {name:12s} | Price={c5['Close']:.{dec}f} | "
+        f"1H={bias_txt:4s} | 15mRSI={c15['rsi']:4.1f} | PB={'YES' if (bull_pb or bear_pb) else 'NO ':3s} | "
+        f"5mTrig={'YES' if (bull_trig or bear_trig) else 'NO'}"
     )
-    print(status_line)
 
-    if verbose:
-        print(f"  1H Close={c1h['Close']:.5f}, 1H 50EMA={c1h['ema50']:.5f}")
-        print(f"  15m Close={c15['Close']:.5f}, 15m 20EMA={c15['ema20']:.5f}")
-        print(f"  5m Closed Bar={bar_id} | BullTrig={bull_trigger} | BearTrig={bear_trigger}")
-
-    if not in_sess or locked or state.get("last_signal_bar") == bar_id:
+    if state.get("losses", 0) >= MAX_DAILY_LOSSES:
+        return
+    if state["last_bars"].get(name) == bar_id:
         return
 
-    signal_side = None
-    if bullish_bias and in_bull_pb and bull_trigger:
-        signal_side = "LONG"
-    elif bearish_bias and in_bear_pb and bear_trigger:
-        signal_side = "SHORT"
+    side = None
+    if bull_1h and bull_pb and bull_trig:
+        side = "LONG"
+    elif bear_1h and bear_pb and bear_trig:
+        side = "SHORT"
 
-    if not signal_side:
+    if not side:
         return
 
+    # 4. ATR-Protected Stop & Position Sizing
     entry = float(c5["Close"])
     recent_5m = df_5m.iloc[-(SWING_LOOKBACK + 1):-1]
-    sl_buf = SL_BUFFER_PIPS * PIP_SIZE
+    sl_buffer = atr * 0.35
 
-    if signal_side == "LONG":
-        sl = float(recent_5m["Low"].min()) - sl_buf
+    if side == "LONG":
+        sl = float(recent_5m["Low"].min()) - sl_buffer
         sl_dist = entry - sl
         be_1r = entry + sl_dist
-        tp_2r = entry + sl_dist * RR_TARGET
+        tp_2r = entry + (sl_dist * RR_TARGET)
     else:
-        sl = float(recent_5m["High"].max()) + sl_buf
+        sl = float(recent_5m["High"].max()) + sl_buffer
         sl_dist = sl - entry
         be_1r = entry - sl_dist
-        tp_2r = entry - sl_dist * RR_TARGET
-
-    if sl_dist <= MIN_SL_PIPS * PIP_SIZE:
-        return
+        tp_2r = entry - (sl_dist * RR_TARGET)
 
     sl_pct = sl_dist / entry
+    if sl_pct < asset["min_sl_pct"] or sl_pct > asset["max_sl_pct"]:
+        print(f"  -> Skipped {name} {side}: stop distance {sl_pct*100:.3f}% outside safe ATR bounds.")
+        return
+
+    risk_usd, mode_label = get_active_risk()
     raw_notional = risk_usd / sl_pct
-    max_notional = ACCOUNT_SIZE_USD * MAX_LEVERAGE_CAP
+    max_notional = ACCOUNT_SIZE_USD * asset["max_lev"]
     vest_size_usd = min(raw_notional, max_notional)
     eff_lev = vest_size_usd / ACCOUNT_SIZE_USD
+    actual_risk = vest_size_usd * sl_pct
 
-    state["last_signal_bar"] = bar_id
+    state["last_bars"][name] = bar_id
     save_state(state)
 
-    title = f"VEST {signal_side} EUR-USD-PERP ({ACCOUNT_MODE})"
+    title = f"A+ VEST {side}: {name} ({mode_label})"
     body = (
         f"Time: {now_ist.strftime('%Y-%m-%d %H:%M IST')}\n"
-        f"Entry (Limit): {entry:.5f}\n"
-        f"Stop-Loss:     {sl:.5f} ({sl_dist / PIP_SIZE:.1f} pips)\n"
-        f"1R Breakeven:  {be_1r:.5f}\n"
-        f"2R TakeProfit: {tp_2r:.5f}\n"
-        f"Vest Size:     ${round(vest_size_usd):,} ({eff_lev:.1f}x)\n"
-        f"Risk / Reward: ${risk_usd:.0f} / ${risk_usd * RR_TARGET:.0f}\n"
-        f"Reminder: Skip if within 15m of red-folder US news (CPI/NFP/FOMC)."
+        f"Entry (Limit): {entry:.{dec}f}\n"
+        f"Stop-Loss:     {sl:.{dec}f} ({sl_pct*100:.2f}%)\n"
+        f"1R Breakeven:  {be_1r:.{dec}f}\n"
+        f"2R TakeProfit: {tp_2r:.{dec}f}\n"
+        f"Vest Size:     ${round(vest_size_usd):,} ({eff_lev:.1f}x / cap {asset['max_lev']:.0f}x)\n"
+        f"Risk / Reward: ${actual_risk:.2f} / ${actual_risk * RR_TARGET:.2f}\n"
+        f"Rules: Max 1 open trade at a time | Skip within 15m of red US news."
     )
     dispatch_alert(title, body)
 
 
+def run_full_scan(state: dict, verbose: bool = False) -> None:
+    now_ist = datetime.now(IST)
+    for asset in ASSETS:
+        try:
+            scan_asset(asset, state, now_ist, verbose=verbose)
+        except Exception as exc:
+            print(f"[Warning] {asset['name']}: {exc}")
+
+
 # ============================================================================
-# 5. CLI ENTRY POINT
+# 6. CLI ENTRY POINT
 # ============================================================================
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Vest Markets EUR/USD Free Live Scanner")
-    parser.add_argument("--once", action="store_true", help="Run a single check and exit")
-    parser.add_argument("--test-alert", action="store_true", help="Send a test desktop + Telegram alert")
+    parser = argparse.ArgumentParser(description="Vest Markets Multi-Asset A+ Pro Scanner")
+    parser.add_argument("--once", action="store_true", help="Run one multi-asset scan and exit")
+    parser.add_argument("--test-alert", action="store_true", help="Send a test alert")
     parser.add_argument("--log-loss", action="store_true", help="Log 1 losing trade for today")
-    parser.add_argument("--reset-day", action="store_true", help="Reset today's loss counter to 0")
+    parser.add_argument("--reset-day", action="store_true", help="Reset today's local loss counter")
     args = parser.parse_args()
 
     state = load_state()
@@ -320,29 +423,30 @@ def main() -> None:
     if args.log_loss:
         state["losses"] = state.get("losses", 0) + 1
         save_state(state)
-        print(f"Logged loss. Today ({state['date']}): {state['losses']}/{MAX_DAILY_LOSSES}.")
-        if state["losses"] >= MAX_DAILY_LOSSES:
-            print("Daily loss limit reached. Scanner will pause new alerts until tomorrow.")
+        print(f"Logged loss: {state['losses']}/{MAX_DAILY_LOSSES}.")
         return
 
     if args.test_alert:
+        risk_usd, mode_label = get_active_risk()
         dispatch_alert(
-            "VEST TEST ALERT (EUR-USD)",
-            "Your desktop & Telegram notifications are working.\n"
-            f"Mode: {ACCOUNT_MODE} | Risk: ${RISK_EVAL_USD if ACCOUNT_MODE == 'EVAL' else RISK_FUNDED_USD:.0f}",
+            f"VEST PRO SCANNER READY ({mode_label})",
+            f"Monitoring: GOLD, EUR/USD, GBP/USD, NAS100\n"
+            f"Active Risk: ${risk_usd:.0f} | 2R Target: ${risk_usd * RR_TARGET:.0f}\n"
+            f"Schedule: 08:00 - 22:30 IST (Mon-Fri)",
         )
         return
 
     if args.once:
-        evaluate_market(state, verbose=True)
+        run_full_scan(state, verbose=True)
         return
 
-    print(f"Starting Vest EUR/USD Scanner ({ACCOUNT_MODE} mode) | Window: 13:00-20:30 IST")
+    risk_usd, mode_label = get_active_risk()
+    print(f"Starting Vest Pro Multi-Asset Scanner | {mode_label} | Risk=${risk_usd:.0f}")
     print("Press Ctrl+C to stop.\n")
     while True:
         try:
             state = load_state()
-            evaluate_market(state, verbose=False)
+            run_full_scan(state, verbose=False)
         except KeyboardInterrupt:
             print("\nScanner stopped.")
             break
