@@ -2,16 +2,15 @@
 """
 Vest Markets Quantitative Multi-Strategy Regime Engine
 ------------------------------------------------------
-Replaces simple pattern-only signals with a 3-strategy data-driven quant engine
-that classifies market regime mathematically (ADX + Kaufman Efficiency Ratio)
-and cross-checks US Dollar Index (DXY) flow before alerting:
+Live 5-market, 2-model quantitative regime engine with direct Vest Markets
+real-time candle feed (zero 15m futures delay) and automatic Yahoo Finance
+fallback + 30-day historical backtester:
 
-  1. REGIME A (Trending: ADX >= 22 & ER >= 0.30)
-     -> Strategy 1: Cross-Asset Trend Pullback (1H EMA Stack + 15m RSI/EMA + DXY Confirmation)
-  2. REGIME B (Mean-Reverting / Range: ADX < 22)
-     -> Strategy 2: Statistical Z-Score Mean Reversion (|Z-Score| >= 2.0 sigma snap-back)
-  3. REGIME C (Volatility Compression -> Expansion)
-     -> Strategy 3: Bollinger/Keltner Squeeze Breakout (>1.4x ATR expansion bar)
+  1. REGIME B (Mean-Reverting / Range: ADX < 24)
+     -> Z-Score Mean Reversion (|Z-Score| >= 2.0 sigma snap-back)
+  2. REGIME C (Volatility Compression -> Expansion)
+     -> Bollinger/Keltner Squeeze Breakout (>1.35x ATR expansion bar)
+  (Trend Pullback is disabled by default after Quant Audit.)
 
 Every candidate is graded by a 0-100 Quantitative Confidence Score; only setups
 scoring >= 75/100 fire an alert, with Drawdown-Shield risk sizing ($10/$6/$4 Eval, $5 Funded).
@@ -19,8 +18,9 @@ scoring >= 75/100 fire an alert, with Drawdown-Shield risk sizing ($10/$6/$4 Eva
 Usage:
     python vest_eurusd_scanner.py              # Live 60s continuous scanner
     python vest_eurusd_scanner.py --once       # Single scan (used by GitHub Actions)
+    python vest_eurusd_scanner.py --test-vest  # Verify live Vest API prices & latency
     python vest_eurusd_scanner.py --status     # Send live Quant Market Pulse to Telegram
-    python vest_eurusd_scanner.py --backtest   # Backtest all 3 strategies over recent 5m data
+    python vest_eurusd_scanner.py --backtest   # Backtest over 30 days of 5m data (Yahoo)
     python vest_eurusd_scanner.py --test-alert # Send test Windows + Telegram alert
     python vest_eurusd_scanner.py --log-loss   # Log 1 losing trade locally
     python vest_eurusd_scanner.py --reset-day  # Reset today's local loss counter
@@ -57,6 +57,15 @@ MAX_DAILY_LOSSES = 2           # Hard stop for the day after 2 losses
 MIN_QUANT_SCORE = 75           # Minimum 0-100 confidence score required to alert
 ENABLE_TREND_PULLBACK = False  # Disabled after Quant Audit (PF 1.07, -12.9R DD)
 
+# Direct Vest Markets public market-data API (real-time, no API key needed)
+USE_VEST_LIVE_FEED = True
+VEST_API_BASES = [
+    "https://api-gateway.hz.vestmarkets.com/v2",
+    "https://api-gateway.hz.vestmarkets.com/v3",
+]
+VEST_SERVER_HEADER = "restserver0"
+BINANCE_DATA_API = "https://data-api.binance.vision/api/v3/klines"
+
 # Periodic Telegram Market Pulse interval (minutes; 60 = hourly, 0 = off)
 STATUS_INTERVAL_MIN = 60
 
@@ -72,7 +81,7 @@ ASSETS = [
         "ticker": "GC=F",
         "dxy_inverse": True,   # Gold typically moves inverse to US Dollar (DXY)
         "start_ist": (8, 0),
-        "end_ist": (21, 30),
+        "end_ist": (22, 30),
         "max_lev": 3.0,        # Vest Gold TLL cap = 3x
         "decimals": 2,
         "min_sl_pct": 0.0012,
@@ -83,7 +92,7 @@ ASSETS = [
         "ticker": "EURUSD=X",
         "dxy_inverse": True,   # EUR/USD moves strongly inverse to DXY
         "start_ist": (12, 30),
-        "end_ist": (21, 0),
+        "end_ist": (22, 30),   # Extended so EUR/USD shows in 9 PM & 10 PM hourly pulse
         "max_lev": 5.0,        # Vest FX TLL cap = 5x
         "decimals": 5,
         "min_sl_pct": 0.0005,
@@ -94,7 +103,7 @@ ASSETS = [
         "ticker": "GBPUSD=X",
         "dxy_inverse": True,   # GBP/USD moves inverse to DXY
         "start_ist": (12, 30),
-        "end_ist": (21, 0),
+        "end_ist": (22, 30),   # Extended so GBP/USD shows in 9 PM & 10 PM hourly pulse
         "max_lev": 5.0,
         "decimals": 5,
         "min_sl_pct": 0.0006,
@@ -231,9 +240,10 @@ def dispatch_alert(title: str, body: str, desktop: bool = True) -> None:
 
 
 # ============================================================================
-# 4. QUANTITATIVE FEATURE ENGINEERING
+# 4. MARKET DATA (VEST LIVE PUBLIC API + YAHOO FINANCE FALLBACK) & FEATURES
 # ============================================================================
 def fetch_ohlc(ticker: str, interval: str, period: str) -> pd.DataFrame:
+    """Fetches historical OHLC from Yahoo Finance (used for 30d backtests & fallback)."""
     df = yf.download(
         tickers=ticker,
         interval=interval,
@@ -246,6 +256,110 @@ def fetch_ohlc(ticker: str, interval: str, period: str) -> pd.DataFrame:
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = [c[0] for c in df.columns]
     return df[["Open", "High", "Low", "Close"]].dropna()
+
+
+def _parse_kline_rows(raw: list) -> pd.DataFrame:
+    rows = []
+    for item in raw:
+        if isinstance(item, (list, tuple)) and len(item) >= 5:
+            ts_val = float(item[0])
+            o, h, l, c = float(item[1]), float(item[2]), float(item[3]), float(item[4])
+        elif isinstance(item, dict):
+            ts_val = float(item.get("openTime") or item.get("t") or item.get("time") or 0)
+            o = float(item.get("open") or item.get("o"))
+            h = float(item.get("high") or item.get("h"))
+            l = float(item.get("low") or item.get("l"))
+            c = float(item.get("close") or item.get("c"))
+        else:
+            continue
+        if ts_val <= 0:
+            continue
+        ts_sec = ts_val / 1000.0 if ts_val > 1e12 else ts_val
+        rows.append((datetime.fromtimestamp(ts_sec, tz=timezone.utc), o, h, l, c))
+    if not rows:
+        raise RuntimeError("Could not parse kline candles")
+    df = pd.DataFrame(rows, columns=["Time", "Open", "High", "Low", "Close"]).set_index("Time")
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    return df[["Open", "High", "Low", "Close"]].dropna()
+
+
+def fetch_vest_klines(symbol: str, interval: str, limit: int = 200) -> pd.DataFrame:
+    """
+    Fetches real-time OHLC candles directly from Vest Markets' public REST API
+    (api-gateway.hz.vestmarkets.com, zero API key required).
+    """
+    vest_interval = {"60m": "1h", "1h": "1h", "15m": "15m", "5m": "5m"}.get(interval, interval)
+    qs = urllib.parse.urlencode({"symbol": symbol, "interval": vest_interval, "limit": limit})
+
+    header_sets = [
+        {"xrestservermm": VEST_SERVER_HEADER, "User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+        {"User-Agent": "Mozilla/5.0", "Accept": "application/json"},
+    ]
+
+    raw = None
+    last_err: Exception | None = None
+    for base in VEST_API_BASES:
+        url = f"{base}/klines?{qs}"
+        for headers in header_sets:
+            try:
+                req = urllib.request.Request(url, headers=headers, method="GET")
+                with urllib.request.urlopen(req, timeout=8) as resp:
+                    if resp.status == 200:
+                        raw = json.loads(resp.read().decode("utf-8"))
+                        break
+            except Exception as exc:
+                last_err = exc
+        if raw is not None:
+            break
+
+    if raw is None:
+        raise RuntimeError(f"Vest API unreachable for {symbol} ({vest_interval}): {last_err}")
+
+    if isinstance(raw, dict):
+        raw = raw.get("klines") or raw.get("data") or raw.get("candles") or []
+
+    if not isinstance(raw, list) or len(raw) < 10:
+        raise RuntimeError(f"Vest API returned insufficient candles for {symbol} ({vest_interval})")
+    return _parse_kline_rows(raw)
+
+
+def fetch_binance_gold_klines(interval: str, limit: int = 200) -> pd.DataFrame:
+    """
+    Zero-delay 24/7 real-time Gold fallback via Binance public market-data CDN
+    using PAXGUSDT (1:1 physical gold-backed token, no API key needed).
+    """
+    b_interval = {"60m": "1h", "1h": "1h", "15m": "15m", "5m": "5m"}.get(interval, interval)
+    qs = urllib.parse.urlencode({"symbol": "PAXGUSDT", "interval": b_interval, "limit": limit})
+    url = f"{BINANCE_DATA_API}?{qs}"
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
+    with urllib.request.urlopen(req, timeout=8) as resp:
+        raw = json.loads(resp.read().decode("utf-8"))
+    if not isinstance(raw, list) or len(raw) < 10:
+        raise RuntimeError("Binance PAXGUSDT returned insufficient candles")
+    return _parse_kline_rows(raw)
+
+
+def fetch_live_ohlc(asset: dict, interval: str, yf_period: str, min_bars: int) -> tuple[pd.DataFrame, str]:
+    """
+    Tries Vest Markets live API first; for GOLD-PERP falls back to real-time
+    PAXGUSDT (0s delay) before Yahoo Finance so Gold signals are never 15m late.
+    """
+    limit = max(120, min_bars + 40)
+    if USE_VEST_LIVE_FEED:
+        try:
+            df = fetch_vest_klines(asset["name"], interval, limit=limit)
+            if len(df) >= min_bars:
+                return df, "VEST"
+        except Exception:
+            pass
+    if asset["name"] == "GOLD-PERP":
+        try:
+            df = fetch_binance_gold_klines(interval, limit=limit)
+            if len(df) >= min_bars:
+                return df, "PAXG"
+        except Exception:
+            pass
+    return fetch_ohlc(asset["ticker"], interval, yf_period), "YF"
 
 
 def compute_rsi(series: pd.Series, length: int = 14) -> pd.Series:
@@ -272,7 +386,7 @@ def compute_atr(df: pd.DataFrame, length: int = 14) -> pd.Series:
 
 
 def compute_adx(df: pd.DataFrame, length: int = 14) -> pd.Series:
-    high, low, close = df["High"], df["Low"], df["Close"]
+    high, low = df["High"], df["Low"]
     up_move = high.diff()
     down_move = -low.diff()
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -345,7 +459,7 @@ def evaluate_bar_signals(
     dxy_bias: str,
 ) -> dict | None:
     """
-    Evaluates all 3 quantitative strategies on the latest closed 5m bar in df5_slice.
+    Evaluates active quantitative strategies on the latest closed 5m bar in df5_slice.
     Returns the highest-scoring valid setup dict (or None).
     """
     c5 = df5_slice.iloc[-1]
@@ -374,7 +488,7 @@ def evaluate_bar_signals(
     candidates = []
 
     # ------------------------------------------------------------------------
-    # STRATEGY 1: REGIME-A TREND PULLBACK (ADX >= 20, ER >= 0.25)
+    # STRATEGY 1: REGIME-A TREND PULLBACK (Disabled by default)
     # ------------------------------------------------------------------------
     if ENABLE_TREND_PULLBACK and adx >= 20.0 and er >= 0.25:
         bull_pb = (c15["Low"] <= c15["ema20"] * 1.0015) and (34.0 <= c15["rsi"] <= 60.0)
@@ -395,10 +509,8 @@ def evaluate_bar_signals(
     # STRATEGY 2: STATISTICAL Z-SCORE MEAN REVERSION (Range: ADX < 24)
     # ------------------------------------------------------------------------
     if adx < 24.0:
-        # Snap-back from extreme statistical stretch (<= -2.0 sigma or >= +2.0 sigma)
         if prev_z <= -2.0 and z > prev_z and c5["Close"] > c5["Open"] and body >= atr * 0.25:
             ds, dtxt = dxy_score("LONG")
-            # Avoid fading a violent 1H downtrend unless deeply oversold
             htf_adj = -10 if bear_1h else 10
             score = 62 + min(18, int(abs(prev_z) * 7)) + htf_adj + ds
             candidates.append(("Z-SCORE MEAN REV", "LONG", min(98, score), dtxt))
@@ -426,7 +538,6 @@ def evaluate_bar_signals(
     if not candidates:
         return None
 
-    # Pick highest-scoring quant candidate that passes MIN_QUANT_SCORE
     candidates.sort(key=lambda x: x[2], reverse=True)
     strat_name, side, score, dxy_txt = candidates[0]
     if score < MIN_QUANT_SCORE:
@@ -474,7 +585,6 @@ def evaluate_bar_signals(
 
 def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbose: bool = False) -> dict | None:
     name = asset["name"]
-    ticker = asset["ticker"]
     dec = asset["decimals"]
 
     if not is_asset_session_open(asset, now_ist):
@@ -484,9 +594,9 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
             print(f"[{now_ist.strftime('%H:%M IST')}] {name:12s} | CLOSED ({s_h:02d}:{s_m:02d}-{e_h:02d}:{e_m:02d} IST)")
         return None
 
-    df_1h = fetch_ohlc(ticker, "60m", "30d")
-    df_15m = fetch_ohlc(ticker, "15m", "7d")
-    df_5m = fetch_ohlc(ticker, "5m", "5d")
+    df_1h, _ = fetch_live_ohlc(asset, "60m", "30d", min_bars=55)
+    df_15m, _ = fetch_live_ohlc(asset, "15m", "7d", min_bars=25)
+    df_5m, src_5m = fetch_live_ohlc(asset, "5m", "5d", min_bars=35)
 
     if len(df_1h) < 55 or len(df_15m) < 25 or len(df_5m) < 35:
         return None
@@ -509,6 +619,7 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
     summary = {
         "name": name,
         "price": f"{c5['Close']:.{dec}f}",
+        "src": src_5m,
         "regime": regime,
         "trend": trend_1h,
         "adx": f"{c5['adx']:.0f}",
@@ -516,7 +627,7 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
     }
 
     print(
-        f"[{now_ist.strftime('%H:%M IST')}] {name:12s} | {summary['price']} | "
+        f"[{now_ist.strftime('%H:%M IST')}] {name:12s} | {summary['price']} [{src_5m:4s}] | "
         f"Regime={regime:7s} | 1H={trend_1h} | ADX={c5['adx']:4.1f} | Z={c5['zscore']:+5.2f} | DXY={dxy_bias}"
     )
 
@@ -537,11 +648,12 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
     state["last_bars"][name] = bar_id
     save_state(state)
 
+    feed_label = "Vest Live" if src_5m == "VEST" else "Live Gold (PAXG)" if src_5m == "PAXG" else "Yahoo"
     title = f"QUANT {sig['side']}: {name} | {sig['strategy']} ({sig['score']}/100)"
     body = (
-        f"Time: {now_ist.strftime('%Y-%m-%d %H:%M IST')} | Mode: {mode_label}\n"
+        f"Time: {now_ist.strftime('%Y-%m-%d %H:%M IST')} | Mode: {mode_label} | Feed: {feed_label}\n"
         f"Regime Data: ADX {sig['adx']:.1f} | Z-Score {sig['zscore']:+.2f} | ER {sig['er']:.2f} | {sig['dxy_txt']}\n"
-        f"Ref Entry:     {sig['entry']:.{dec}f} (use live Vest Limit)\n"
+        f"Vest Entry:    {sig['entry']:.{dec}f}\n"
         f"Stop-Loss:     {sig['sl']:.{dec}f} ({sig['sl_dir']}{sig['sl_dist']:.{dec}f} / {sig['sl_pct']*100:.2f}%)\n"
         f"1R Breakeven:  {sig['be_1r']:.{dec}f} ({sig['tp_dir']}{sig['sl_dist']:.{dec}f})\n"
         f"2R TakeProfit: {sig['tp_2r']:.{dec}f} ({sig['tp_dir']}{sig['sl_dist'] * RR_TARGET:.{dec}f})\n"
@@ -554,8 +666,27 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
 
 
 # ============================================================================
-# 6. HOURLY QUANT PULSE & HISTORICAL BACKTESTER
+# 6. HOURLY QUANT PULSE, VEST FEED TEST & HISTORICAL BACKTESTER
 # ============================================================================
+def test_vest_feed() -> None:
+    """Tests live 5m feed resolution (Vest API -> PAXG Gold -> Yahoo) & latency."""
+    now_utc = datetime.now(timezone.utc)
+    print("Testing Live 5m Feeds (Vest Gateway -> PAXG Gold -> Yahoo)...\n")
+    for asset in ASSETS:
+        name = asset["name"]
+        dec = asset["decimals"]
+        try:
+            df, feed = fetch_live_ohlc(asset, "5m", "5d", min_bars=10)
+            last_ts = df.index[-1]
+            if last_ts.tzinfo is None:
+                last_ts = last_ts.replace(tzinfo=timezone.utc)
+            age_min = (now_utc - last_ts).total_seconds() / 60.0
+            last_ist = last_ts.astimezone(IST).strftime("%H:%M IST")
+            print(f"  OK [{feed:4s}] | {name:12s} | Price: {df['Close'].iloc[-1]:.{dec}f} | Latest 5m Bar: {last_ist} ({age_min:.1f}m ago)")
+        except Exception as exc:
+            print(f" FAIL       | {name:12s} | {exc}")
+
+
 def maybe_send_status_pulse(summaries: list[dict], dxy_bias: str, state: dict, now_ist: datetime, force: bool = False) -> None:
     if not summaries:
         return
@@ -577,7 +708,7 @@ def maybe_send_status_pulse(summaries: list[dict], dxy_bias: str, state: dict, n
         "",
     ]
     for s in summaries:
-        lines.append(f"• {s['name']}: {s['price']} | {s['regime']} ({s['trend']}) | ADX {s['adx']} | Z {s['z']}")
+        lines.append(f"• {s['name']}: {s['price']} [{s['src']}] | {s['regime']} ({s['trend']}) | ADX {s['adx']} | Z {s['z']}")
     lines.append("\nActive Quant Models: Z-Score Mean Reversion + Squeeze Breakout (Trend Pullback OFF).")
     dispatch_alert("VEST QUANT PULSE", "\n".join(lines), desktop=False)
 
@@ -589,12 +720,10 @@ def _summarize_trades(trades: list[dict]) -> dict:
     gross_r = sum(t["gross_r"] for t in trades)
     net_r = sum(t["net_r"] for t in trades)
 
-    # Profit factor on realistic net R
     pos_r = sum(t["net_r"] for t in trades if t["net_r"] > 0)
     neg_r = abs(sum(t["net_r"] for t in trades if t["net_r"] < 0))
     pf = (pos_r / neg_r) if neg_r > 0 else float("inf")
 
-    # Max Drawdown (in R) & Max Consecutive Losses chronologically
     ordered = sorted(trades, key=lambda x: x["ts"])
     cum = peak = max_dd = 0.0
     cur_streak = max_streak = 0
@@ -629,8 +758,8 @@ def _summarize_trades(trades: list[dict]) -> dict:
 
 def run_backtest() -> None:
     """Institutional-style 30-day audit: Per-Market, Per-Strategy, Slippage, Max DD & Vest Eval Sim."""
-    SLIP_WIN_BE_R = 0.05  # Realistic spread/slippage drag on wins & BE stops
-    SLIP_LOSS_R = 0.08    # Realistic taker fee + stop-loss slippage on losses
+    SLIP_WIN_BE_R = 0.05
+    SLIP_LOSS_R = 0.08
 
     print("Running 30-day Quant Audit (1R BE, 2R TP, Realistic Slippage & Max DD)...\n")
     all_trades: list[dict] = []
@@ -725,7 +854,6 @@ def run_backtest() -> None:
     pwlb = f"{pst['w']}/{pst['l']}/{pst['be']}"
     print(f"{'PORTFOLIO':12s} | {pst['n']:3d} {pwlb:>10s} | {pst['wr']:5.1f}% | {pst['pf']:5.2f} | {pst['gross_r']:+6.1f}R | {pst['net_r']:+6.1f}R | -{pst['max_dd']:4.1f}R | {pst['max_streak']:>5d} in a row")
 
-    # 2. Per-Strategy Breakdown
     print("\n=== 2. PER-STRATEGY AUDIT (Which Model Actually Makes Money?) ===")
     print(f"{'Strategy':18s} | {'N':>3s} {'W/L/BE':>10s} | {'Win%':>6s} | {'PF':>5s} | {'GrossR':>7s} | {'NetR':>7s} | {'MaxDD':>6s}")
     print("-" * 80)
@@ -735,7 +863,6 @@ def run_backtest() -> None:
         wlb = f"{st['w']}/{st['l']}/{st['be']}"
         print(f"{strat_name:18s} | {st['n']:3d} {wlb:>10s} | {st['wr']:5.1f}% | {st['pf']:5.2f} | {st['gross_r']:+6.1f}R | {st['net_r']:+6.1f}R | -{st['max_dd']:4.1f}R")
 
-    # 3. Vest $1,000 Evaluation + Funded Simulation (Drawdown Shield $10/$6/$4 -> Funded $5)
     print("\n=== 3. VEST $1,000 EVAL -> FUNDED SIM ($10/$6/$4 Eval, then $5 Funded, Floor $940) ===")
     ordered = sorted(all_trades, key=lambda x: x["ts"])
     if ordered:
@@ -762,7 +889,6 @@ def run_backtest() -> None:
                 if eq >= 1100.0:
                     passed_info = (idx, dstr, len(seen_days))
             else:
-                # Account is now FUNDED: switches to safer $5 risk
                 funded_pnl += t["net_r"] * RISK_FUNDED
 
         print(f"Test Window:           {start_date} -> {end_date} ({len(seen_days)} active trading days)")
@@ -794,14 +920,19 @@ def run_full_scan(state: dict, verbose: bool = False, force_status: bool = False
 def main() -> None:
     parser = argparse.ArgumentParser(description="Vest Markets Quantitative Multi-Strategy Scanner")
     parser.add_argument("--once", action="store_true", help="Run one multi-asset quant scan and exit")
+    parser.add_argument("--test-vest", action="store_true", help="Test live Vest Markets API prices & latency")
     parser.add_argument("--status", action="store_true", help="Send live Quant Pulse to Telegram now")
-    parser.add_argument("--backtest", action="store_true", help="Backtest all 3 strategies over 30 days")
+    parser.add_argument("--backtest", action="store_true", help="Backtest active strategies over 30 days")
     parser.add_argument("--test-alert", action="store_true", help="Send test notification")
     parser.add_argument("--log-loss", action="store_true", help="Log 1 losing trade locally")
     parser.add_argument("--reset-day", action="store_true", help="Reset today's local loss counter")
     args = parser.parse_args()
 
     state = load_state()
+
+    if args.test_vest:
+        test_vest_feed()
+        return
 
     if args.backtest:
         run_backtest()
@@ -825,6 +956,7 @@ def main() -> None:
             f"VEST QUANT ENGINE READY ({mode_label})",
             f"2 Proven Models: Z-Score Mean Rev + Squeeze Breakout\n"
             f"Markets: GOLD, EUR/USD, GBP/USD, NAS100, SP500 + DXY\n"
+            f"Live Feed: Vest Markets Public API (Yahoo fallback)\n"
             f"Risk: ${risk_usd:.0f} | Min Quant Score: {MIN_QUANT_SCORE}/100",
         )
         return
