@@ -64,7 +64,8 @@ VEST_API_BASES = [
     "https://api-gateway.hz.vestmarkets.com/v3",
 ]
 VEST_SERVER_HEADER = "restserver0"
-BINANCE_DATA_API = "https://data-api.binance.vision/api/v3/klines"
+TWELVEDATA_API_KEY = os.environ.get("TWELVEDATA_API_KEY", "").strip()
+TWELVEDATA_API_BASE = "https://api.twelvedata.com/time_series"
 
 # Periodic Telegram Market Pulse interval (minutes; 60 = hourly, 0 = off)
 STATUS_INTERVAL_MIN = 60
@@ -323,26 +324,41 @@ def fetch_vest_klines(symbol: str, interval: str, limit: int = 200) -> pd.DataFr
     return _parse_kline_rows(raw)
 
 
-def fetch_binance_gold_klines(interval: str, limit: int = 200) -> pd.DataFrame:
+def fetch_twelvedata_gold(interval: str, outputsize: int = 200) -> pd.DataFrame:
     """
-    Zero-delay 24/7 real-time Gold fallback via Binance public market-data CDN
-    using PAXGUSDT (1:1 physical gold-backed token, no API key needed).
+    Fetches real-time spot Gold (XAU/USD) from Twelve Data when TWELVEDATA_API_KEY
+    is set (no crypto depegs, no 10m futures delay).
     """
-    b_interval = {"60m": "1h", "1h": "1h", "15m": "15m", "5m": "5m"}.get(interval, interval)
-    qs = urllib.parse.urlencode({"symbol": "PAXGUSDT", "interval": b_interval, "limit": limit})
-    url = f"{BINANCE_DATA_API}?{qs}"
+    td_interval = {"60m": "1h", "1h": "1h", "15m": "15min", "5m": "5min"}.get(interval, interval)
+    qs = urllib.parse.urlencode({
+        "symbol": "XAU/USD",
+        "interval": td_interval,
+        "outputsize": outputsize,
+        "timezone": "UTC",
+        "apikey": TWELVEDATA_API_KEY,
+    })
+    url = f"{TWELVEDATA_API_BASE}?{qs}"
     req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"}, method="GET")
     with urllib.request.urlopen(req, timeout=8) as resp:
-        raw = json.loads(resp.read().decode("utf-8"))
-    if not isinstance(raw, list) or len(raw) < 10:
-        raise RuntimeError("Binance PAXGUSDT returned insufficient candles")
-    return _parse_kline_rows(raw)
+        payload = json.loads(resp.read().decode("utf-8"))
+    values = payload.get("values")
+    if not isinstance(values, list) or len(values) < 10:
+        raise RuntimeError(f"Twelve Data error: {payload.get('message', 'no values')}")
+    rows = []
+    for item in values:
+        ts = datetime.strptime(item["datetime"], "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc)
+        rows.append((ts, float(item["open"]), float(item["high"]), float(item["low"]), float(item["close"])))
+    df = pd.DataFrame(rows, columns=["Time", "Open", "High", "Low", "Close"]).set_index("Time")
+    df = df[~df.index.duplicated(keep="last")].sort_index()
+    return df[["Open", "High", "Low", "Close"]].dropna()
 
 
 def fetch_live_ohlc(asset: dict, interval: str, yf_period: str, min_bars: int) -> tuple[pd.DataFrame, str]:
     """
-    Tries Vest Markets live API first; for GOLD-PERP falls back to real-time
-    PAXGUSDT (0s delay) before Yahoo Finance so Gold signals are never 15m late.
+    Feed priority:
+      1. Vest Markets public API (real-time for EUR-USD-PERP & GBP-USD-PERP)
+      2. Twelve Data spot XAU/USD for GOLD-PERP (only if TWELVEDATA_API_KEY is set)
+      3. Yahoo Finance fallback (GC=F, NQ=F, ES=F) - no crypto depegs
     """
     limit = max(120, min_bars + 40)
     if USE_VEST_LIVE_FEED:
@@ -352,11 +368,11 @@ def fetch_live_ohlc(asset: dict, interval: str, yf_period: str, min_bars: int) -
                 return df, "VEST"
         except Exception:
             pass
-    if asset["name"] == "GOLD-PERP":
+    if asset["name"] == "GOLD-PERP" and TWELVEDATA_API_KEY:
         try:
-            df = fetch_binance_gold_klines(interval, limit=limit)
+            df = fetch_twelvedata_gold(interval, outputsize=limit)
             if len(df) >= min_bars:
-                return df, "PAXG"
+                return df, "TD"
         except Exception:
             pass
     return fetch_ohlc(asset["ticker"], interval, yf_period), "YF"
@@ -595,8 +611,11 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
         return None
 
     df_1h, _ = fetch_live_ohlc(asset, "60m", "30d", min_bars=55)
-    df_15m, _ = fetch_live_ohlc(asset, "15m", "7d", min_bars=25)
     df_5m, src_5m = fetch_live_ohlc(asset, "5m", "5d", min_bars=35)
+    if src_5m == "TD":
+        df_15m = df_5m.resample("15min").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
+    else:
+        df_15m, _ = fetch_live_ohlc(asset, "15m", "7d", min_bars=25)
 
     if len(df_1h) < 55 or len(df_15m) < 25 or len(df_5m) < 35:
         return None
@@ -648,12 +667,14 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
     state["last_bars"][name] = bar_id
     save_state(state)
 
-    feed_label = "Vest Live" if src_5m == "VEST" else "Live Gold (PAXG)" if src_5m == "PAXG" else "Yahoo"
+    now_utc = now_ist.astimezone(timezone.utc)
+    feed_label = "Vest Live" if src_5m == "VEST" else "TwelveData XAU" if src_5m == "TD" else "Yahoo (use Vest In $)"
+    entry_label = "Vest Entry:   " if src_5m == "VEST" else "Ref Entry:    "
     title = f"QUANT {sig['side']}: {name} | {sig['strategy']} ({sig['score']}/100)"
     body = (
-        f"Time: {now_ist.strftime('%Y-%m-%d %H:%M IST')} | Mode: {mode_label} | Feed: {feed_label}\n"
+        f"Time: {now_ist.strftime('%Y-%m-%d %H:%M IST')} ({now_utc.strftime('%H:%M UTC')}) | {mode_label} | Feed: {feed_label}\n"
         f"Regime Data: ADX {sig['adx']:.1f} | Z-Score {sig['zscore']:+.2f} | ER {sig['er']:.2f} | {sig['dxy_txt']}\n"
-        f"Vest Entry:    {sig['entry']:.{dec}f}\n"
+        f"{entry_label} {sig['entry']:.{dec}f}\n"
         f"Stop-Loss:     {sig['sl']:.{dec}f} ({sig['sl_dir']}{sig['sl_dist']:.{dec}f} / {sig['sl_pct']*100:.2f}%)\n"
         f"1R Breakeven:  {sig['be_1r']:.{dec}f} ({sig['tp_dir']}{sig['sl_dist']:.{dec}f})\n"
         f"2R TakeProfit: {sig['tp_2r']:.{dec}f} ({sig['tp_dir']}{sig['sl_dist'] * RR_TARGET:.{dec}f})\n"
@@ -671,7 +692,7 @@ def scan_asset(asset: dict, state: dict, now_ist: datetime, dxy_bias: str, verbo
 def test_vest_feed() -> None:
     """Tests live 5m feed resolution (Vest API -> PAXG Gold -> Yahoo) & latency."""
     now_utc = datetime.now(timezone.utc)
-    print("Testing Live 5m Feeds (Vest Gateway -> PAXG Gold -> Yahoo)...\n")
+    print("Testing Live 5m Feeds (Vest Gateway -> TwelveData XAU -> Yahoo)...\n")
     for asset in ASSETS:
         name = asset["name"]
         dec = asset["decimals"]
